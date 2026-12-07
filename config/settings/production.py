@@ -132,11 +132,13 @@ if os.environ.get('VERCEL') == '1':
             h = host.strip()
             if h and h not in ALLOWED_HOSTS:
                 ALLOWED_HOSTS.append(h)
-    CORS_ALLOW_ALL_ORIGINS = True
-    CORS_ORIGIN_ALLOW_ALL = True
 
+# Only the deployed frontend may call the API from a browser.
+CORS_ALLOW_ALL_ORIGINS = False
+CORS_ALLOWED_ORIGINS = [
+    "https://examinefontend.vercel.app",
+]
 
-
-
-
-
+CSRF_TRUSTED_ORIGINS = [
+    "https://examinefontend.vercel.app",
+]
