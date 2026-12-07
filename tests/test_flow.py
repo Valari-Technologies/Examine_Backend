@@ -1379,3 +1379,34 @@ class AuthorAccountTests(APITestCase):
         )
         self.assertEqual(wrong_password.status_code, no_such_user.status_code)
         self.assertEqual(str(wrong_password.data), str(no_such_user.data))
+
+
+class PublisherCannotSitTests(FlowTestCase):
+    def setUp(self):
+        self.owner = self.author()
+        self.public_id, token = self.build_test(owner=self.owner)
+        self.add_question(self.public_id, token)
+        self.publish(self.public_id, token)
+
+    def test_the_owner_is_told_and_refused(self):
+        self.client.force_authenticate(user=self.owner)
+        page = self.client.get(reverse('public-test', args=[self.public_id]))
+        self.assertTrue(page.data['is_admin'])
+        response = self.start_attempt(self.public_id)
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertIn('manage this exam', response.data['detail'])
+
+    def test_a_co_administrator_is_refused_too(self):
+        colleague = self.author('colleague@example.com')
+        Test.objects.get(public_id=self.public_id).administrators.create(user=colleague)
+        self.client.force_authenticate(user=colleague)
+        self.assertEqual(self.start_attempt(self.public_id).status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_candidates_and_other_accounts_still_get_in(self):
+        page = self.client.get(reverse('public-test', args=[self.public_id]))
+        self.assertFalse(page.data['is_admin'])
+        self.assertEqual(self.start_attempt(self.public_id).status_code, status.HTTP_201_CREATED)
+        self.client.force_authenticate(user=self.author('stranger@example.com'))
+        self.assertEqual(
+            self.start_attempt(self.public_id, name='Sam').status_code, status.HTTP_201_CREATED,
+        )

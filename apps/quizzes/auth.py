@@ -84,6 +84,16 @@ def has_admin_access(request, test):
     return admin_role(request, test) is not None
 
 
+def manages_test(request, test):
+    """Whether the signed-in account owns or co-administers this exam.
+
+    Such an account may not sit the exam: its own results would mix with the
+    candidates', and it can already see every answer. A bare admin token does
+    not count, so a candidate who once had the password is not locked out.
+    """
+    return admin_role(request, test) in (Role.OWNER, Role.CO_ADMIN)
+
+
 class IsTestOwner(permissions.BasePermission):
     """The two things only the owner decides: deletion and who administers."""
 

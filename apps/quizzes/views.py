@@ -13,7 +13,7 @@ from rest_framework.views import APIView
 
 from django.contrib.auth import get_user_model
 
-from .auth import IsTestAdmin, IsTestOwner, Role, admin_role, make_admin_token
+from .auth import IsTestAdmin, IsTestOwner, Role, admin_role, make_admin_token, manages_test
 from .importing import parse_csv, read_upload, template_csv
 from .models import Question, Test, TestAdministrator
 from .serializers import (
@@ -561,4 +561,8 @@ class PublicTestView(APIView):
 
     def get(self, request, public_id):
         test = get_object_or_404(Test, public_id=public_id)
-        return Response(PublicTestSerializer(test).data)
+        data = PublicTestSerializer(test).data
+        # Lets the exam page tell its publisher they cannot sit it, and offer
+        # the preview instead, before they fill in the start form.
+        data['is_admin'] = manages_test(request, test)
+        return Response(data)

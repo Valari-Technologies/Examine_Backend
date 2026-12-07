@@ -22,6 +22,7 @@ from rest_framework.response import Response as ApiResponse
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from apps.quizzes.auth import manages_test
 from apps.quizzes.grading import State, grade, score_attempt
 from apps.quizzes.models import Question, Test
 
@@ -137,6 +138,13 @@ class StartAttemptView(APIView):
         # each other for a few milliseconds; starts on other exams are not
         # affected. (SQLite ignores the lock; it serialises writes anyway.)
         test = get_object_or_404(Test.objects.select_for_update(), public_id=public_id)
+
+        if manages_test(request, test):
+            return ApiResponse(
+                {'detail': 'You manage this exam, so you cannot take it. '
+                           'Use Preview to see it as a candidate would.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         is_open, reason = test.availability()
         if not is_open:
