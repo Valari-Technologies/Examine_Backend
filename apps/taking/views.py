@@ -310,7 +310,7 @@ class SaveAnswerView(APIView):
 
 
 class SubmitAttemptView(APIView):
-    """Grade and finish. Returns exactly what the test's settings permit."""
+    """Grade and finish. The candidate gets a receipt; the grades are the author's."""
 
     permission_classes = [AllowAny]
 
@@ -351,64 +351,21 @@ class SubmitAttemptView(APIView):
 
 
 def build_result_payload(attempt):
-    """The results screen, filtered by what the author chose to reveal.
+    """What a candidate gets back after submitting: a receipt, nothing more.
 
-    Every branch here is a setting on the Settings tab. The default is to
-    reveal little: a score and nothing else.
+    Scores, answers and the answer key are for the exam's author only, and are
+    read on the Reports tab. A candidate never sees them, whatever the exam's
+    older show_* settings say, so the key cannot leak through a finished
+    attempt and no candidate learns a mark before the author releases it.
     """
     test = attempt.test
-    payload = {
+    return {
         'status': attempt.status,
         'test_name': test.name,
         'taker_name': attempt.taker_name,
         'conclusion_text': test.conclusion_text,
         'submitted_at': attempt.finished_at,
-        'show_score': test.show_score,
-        'show_responses': test.show_responses,
-        'needs_manual_grading': attempt.needs_manual_grading,
+        'show_score': False,
+        'show_responses': False,
+        'needs_manual_grading': False,
     }
-
-    if test.show_score:
-        payload.update({
-            'points_earned': attempt.points_earned,
-            'points_possible': attempt.points_possible,
-            'percent': attempt.percent,
-        })
-        passed = attempt.passed
-        if passed is not None:
-            payload['passed'] = passed
-            payload['result_message'] = test.pass_message if passed else test.fail_message
-
-    if test.show_responses:
-        items = []
-        responses = attempt.responses.select_related('question').prefetch_related(
-            'question__options'
-        )
-        for response in responses:
-            question = response.question
-            item = {
-                'question': question.id,
-                'prompt': question.prompt,
-                'type': question.type,
-                'points': question.points,
-                'answer': response.answer,
-                'options': [{'id': o.id, 'text': o.text} for o in question.options.all()],
-            }
-            if test.show_correctness:
-                item['state'] = response.state
-                item['points_awarded'] = response.points_awarded
-            if test.show_correct_answer:
-                if question.type in Question.CHOICE_TYPES:
-                    item['correct_options'] = [
-                        o.id for o in question.options.all() if o.is_correct
-                    ]
-                elif question.type == Question.Type.FILL_BLANK:
-                    item['accepted_answers'] = question.accepted_answers
-            if test.show_explanation and question.explanation:
-                item['explanation'] = question.explanation
-            if response.comment:
-                item['comment'] = response.comment
-            items.append(item)
-        payload['responses'] = items
-
-    return payload

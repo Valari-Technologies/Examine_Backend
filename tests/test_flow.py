@@ -104,10 +104,47 @@ class FlowTestCase(APITestCase):
         )
 
     def submit(self, attempt_token):
-        return self.client.post(
+        """Submit, then hand back the graded result as the author sees it.
+
+        The candidate's own response is only a receipt, so grading is checked
+        against what was stored. ``.json()`` gives that graded view;
+        ``.receipt`` is what the candidate was actually sent.
+        """
+        response = self.client.post(
             reverse('attempt-submit'), {}, format='json', HTTP_X_ATTEMPT_TOKEN=attempt_token
         )
+        return GradedSubmit(response, attempt_token)
 
+
+
+class GradedSubmit:
+    """A submit response whose ``.json()`` is the stored, graded attempt."""
+
+    def __init__(self, response, attempt_token):
+        self.status_code = response.status_code
+        self.data = getattr(response, 'data', None)
+        self.receipt = response
+        self._token = attempt_token
+
+    def json(self):
+        attempt = Attempt.objects.get(token=self._token)
+        return {
+            'status': attempt.status,
+            'percent': attempt.percent,
+            'points_earned': attempt.points_earned,
+            'points_possible': attempt.points_possible,
+            'passed': attempt.passed,
+            'needs_manual_grading': attempt.needs_manual_grading,
+            'responses': [
+                {
+                    'question': r.question_id,
+                    'state': r.state,
+                    'points_awarded': r.points_awarded,
+                    'answer': r.answer,
+                }
+                for r in attempt.responses.order_by('id')
+            ],
+        }
 
 class BuildTests(FlowTestCase):
     def test_building_requires_an_account(self):
@@ -466,16 +503,21 @@ class TakeTestTests(FlowTestCase):
         other = self.start_attempt(self.public_id, name='Roger')
         self.assertEqual(other.status_code, status.HTTP_201_CREATED)
 
-    def test_results_hidden_when_the_author_says_so(self):
+    def test_candidate_never_sees_results_even_if_settings_allow(self):
         self.client.patch(
             reverse('test-settings', args=[self.public_id]),
-            {'show_score': False, 'show_responses': False},
+            {'show_score': True, 'show_responses': True,
+             'show_correctness': True, 'show_correct_answer': True},
             format='json', **self.admin_headers(self.token),
         )
         started = self.start_attempt(self.public_id).json()
-        result = self.submit(started['attempt_token']).json()
-        self.assertNotIn('percent', result)
-        self.assertNotIn('responses', result)
+        receipt = self.submit(started['attempt_token']).receipt.json()
+        self.assertEqual(receipt['status'], Attempt.Status.SUBMITTED)
+        for hidden in ('percent', 'points_earned', 'points_possible', 'passed',
+                       'result_message', 'responses'):
+            self.assertNotIn(hidden, receipt)
+        self.assertFalse(receipt['show_score'])
+        self.assertFalse(receipt['show_responses'])
 
     def test_closed_test_refuses_new_attempts(self):
         self.client.post(
