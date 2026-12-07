@@ -2,7 +2,7 @@
 from django.urls import reverse
 from rest_framework import status
 
-from apps.quizzes.models import BankQuestion, Question, Test
+from apps.quizzes.models import BankQuestion, Chapter, Question, Test
 
 from .test_flow import FlowTestCase
 
@@ -155,3 +155,101 @@ class PublishAccessTests(FlowTestCase):
         full = self.start_attempt(self.public_id, name='Second')
         self.assertEqual(full.status_code, status.HTTP_403_FORBIDDEN)
         self.assertIn('full', full.data['detail'])
+
+
+class BankImportTests(BankTests):
+    CSV = (
+        'chapter,type,question,points,ungraded,choice_a,choice_b,choice_c,choice_d,choice_e,correct\n'
+        'Algebra,mc_one,What is 2+2?,1,no,3,4,,,,b\n'
+        'Geometry,true_false,A square has four sides.,1,no,,,,,,true\n'
+        'algebra ,fill_blank,x + 1 = 3; x = __,1,no,,,,,,2\n'
+        '# a comment line,,,,,,,,,,\n'
+    )
+
+    def upload(self, url, text, name='bank.csv', **extra):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        data = {'file': SimpleUploadedFile(name, text.encode('utf-8'), content_type='text/csv')}
+        data.update(extra)
+        return self.client.post(url, data, format='multipart')
+
+    def test_template_downloads_with_a_chapter_column(self):
+        response = self.client.get(reverse('bank-template'))
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.content.decode().startswith('chapter,type,question'))
+
+    def test_template_imports_as_is(self):
+        subject = self.subject('Science')
+        template = self.client.get(reverse('bank-template')).content.decode()
+        response = self.upload(reverse('bank-subject-import', args=[subject]), template)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data['created'], 5)
+
+    def test_rows_are_split_into_chapters_and_can_go_on_an_exam(self):
+        subject = self.subject('Maths')
+        existing = self.chapter(subject, 'Algebra')
+        response = self.upload(reverse('bank-subject-import', args=[subject]), self.CSV)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data['created'], 3)
+        self.assertEqual(response.data['chapters_created'], ['Geometry'])
+        self.assertEqual(response.data['by_chapter'], {'Algebra': 2, 'Geometry': 1})
+        self.assertEqual(BankQuestion.objects.filter(chapter_id=existing).count(), 2)
+
+        # The imported chapter goes onto an exam like any other.
+        public_id = self.new_exam()
+        added = self.client.post(
+            reverse('question-from-bank', args=[public_id]),
+            {'chapter_ids': [existing]}, format='json',
+        )
+        self.assertEqual(added.data['added'], 2)
+
+    def test_a_bad_row_imports_nothing(self):
+        subject = self.subject('Maths')
+        bad = self.CSV + 'Algebra,mc_one,Broken,1,no,a,b,,,,z\n'
+        response = self.upload(reverse('bank-subject-import', args=[subject]), bad)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(BankQuestion.objects.count(), 0)
+        self.assertFalse(Chapter.objects.filter(name='Geometry').exists())
+
+    def test_blank_chapter_uses_the_default_or_is_refused(self):
+        subject = self.subject('Maths')
+        text = 'type,question,correct,choice_a,choice_b\nmc_one,Q?,a,yes,no\n'
+        url = reverse('bank-subject-import', args=[subject])
+        self.assertEqual(self.upload(url, text).status_code, status.HTTP_400_BAD_REQUEST)
+        response = self.upload(url, text, chapter='Misc')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data['chapters_created'], ['Misc'])
+
+    def test_chapter_import_ignores_the_chapter_column(self):
+        chapter = self.chapter(self.subject('Maths'), 'Mixed')
+        response = self.upload(reverse('bank-chapter-import', args=[chapter]), self.CSV)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(BankQuestion.objects.filter(chapter_id=chapter).count(), 3)
+
+    def test_another_authors_subject_is_out_of_reach(self):
+        subject = self.subject('Maths')
+        self.client.force_authenticate(user=self.author('other@example.com'))
+        response = self.upload(reverse('bank-subject-import', args=[subject]), self.CSV)
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_workbooks_are_refused(self):
+        subject = self.subject('Maths')
+        response = self.upload(reverse('bank-subject-import', args=[subject]), 'PK\x03\x04', name='q.xlsx')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_the_bank_screens_option_numbered_template_imports(self):
+        subject = self.subject('Physics')
+        text = (
+            'chapter,type,question,option_1,option_2,option_3,option_4,option_5,option_6,correct,points,explanation\n'
+            'Kinematics,mc_one,SI unit of velocity?,m/s,m/s²,km,N,,,1,1,Distance over time.\n'
+            'Kinematics,mc_many,Which are vectors?,Velocity,Speed,Displacement,Mass,,,1;3,2,\n'
+            'Dynamics,true_false,F = ma.,,,,,,,True,1,\n'
+            'Dynamics,fill_blank,The unit of force is the ____.,,,,,,,newton|N,1,\n'
+            'Dynamics,essay,Explain Newton’s third law.,,,,,,,,5,\n'
+        )
+        response = self.upload(reverse('bank-subject-import', args=[subject]), text)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data['by_chapter'], {'Kinematics': 2, 'Dynamics': 3})
+        vectors = BankQuestion.objects.get(prompt='Which are vectors?')
+        self.assertEqual(
+            [o.text for o in vectors.options.filter(is_correct=True)], ['Velocity', 'Displacement'],
+        )

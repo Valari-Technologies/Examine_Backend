@@ -14,7 +14,7 @@ from rest_framework.views import APIView
 from django.contrib.auth import get_user_model
 
 from .auth import IsTestAdmin, IsTestOwner, Role, admin_role, make_admin_token
-from .importing import SAVE_AS_CSV, parse_csv, reject_non_csv, template_csv
+from .importing import parse_csv, read_upload, template_csv
 from .models import Question, Test, TestAdministrator
 from .serializers import (
     AddAdministratorSerializer,
@@ -404,45 +404,13 @@ class QuestionImportView(TestScopedView):
     def post(self, request, public_id):
         test = self.get_test()
 
-        upload = request.FILES.get('file')
-        if upload is None:
-            return Response(
-                {'detail': 'Attach the filled-in template as "file".'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if upload.size > 2 * 1024 * 1024:
-            return Response(
-                {'detail': 'That file is larger than 2 MB. A question template is a few kB.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        raw = upload.read()
-
-        # CSV only, and said plainly: a workbook parsed as text produces a wall
-        # of row errors about question types, which tells an author nothing
-        # about what they actually did wrong.
-        wrong_format = reject_non_csv(upload.name, raw)
-        if wrong_format:
-            return Response(
-                {'detail': wrong_format},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        try:
-            # utf-8-sig: Excel writes a byte-order mark, and without this the
-            # first header reads as "﻿type" and nothing matches.
-            text = raw.decode('utf-8-sig')
-        except UnicodeDecodeError:
-            try:
-                text = raw.decode('latin-1')
-            except UnicodeDecodeError:
-                return Response(
-                    {'detail': f'Could not read that file as text — CSV only. {SAVE_AS_CSV}'},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+        text, problem = read_upload(request.FILES.get('file'))
+        if problem:
+            return Response({'detail': problem}, status=status.HTTP_400_BAD_REQUEST)
 
         payloads, errors = parse_csv(text)
+        for payload in payloads:
+            payload.pop('chapter', None)
 
         limit = test.question_limit
         if limit is not None and test.questions.count() + len(payloads) > limit:

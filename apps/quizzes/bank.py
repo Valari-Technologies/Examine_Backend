@@ -12,7 +12,9 @@ somebody has already sat.
 from django.db import transaction
 from django.db.models import Max, Q
 from django.shortcuts import get_object_or_404
+from django.http import HttpResponse
 from rest_framework import status
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -24,7 +26,8 @@ from .serializers import (
     QuestionSerializer,
     SubjectSerializer,
 )
-from .views import TestScopedView
+from .importing import bank_template_csv, parse_csv, read_upload
+from .views import TestScopedView, _first_error
 
 
 def _subjects(user):
@@ -146,6 +149,104 @@ class BankQuestionDetailView(APIView):
     def delete(self, request, pk):
         self.get_question().delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class BankTemplateView(APIView):
+    """The CSV template for the bank: the exam template plus a chapter column."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        response = HttpResponse(bank_template_csv(), content_type='text/csv; charset=utf-8')
+        response['Content-Disposition'] = 'attachment; filename="examine-bank-template.csv"'
+        return response
+
+
+def _import_into_bank(request, subject, fixed_chapter=None):
+    """Validate a whole bank CSV, then file every row under its chapter.
+
+    All-or-nothing, like the exam import. With ``fixed_chapter`` every row goes
+    there and the chapter column is ignored; otherwise each row names its own
+    chapter, and rows that leave it blank fall back to the optional ``chapter``
+    form field. Missing chapters are created, matching names case-insensitively.
+    """
+    text, problem = read_upload(request.FILES.get('file'))
+    if problem:
+        return Response({'detail': problem}, status=status.HTTP_400_BAD_REQUEST)
+
+    payloads, errors = parse_csv(text)
+    default_name = (request.data.get('chapter') or '').strip()
+
+    rows = []  # (chapter name, validated serializer)
+    for index, payload in enumerate(payloads, start=1):
+        name = fixed_chapter.name if fixed_chapter else (payload.pop('chapter') or default_name)
+        payload.pop('chapter', None)
+        label = f'Question {index} ({payload["prompt"][:40]}…)'
+        if not name:
+            errors.append(f'{label}: the chapter column is empty.')
+            continue
+        if len(name) > 255:
+            errors.append(f'{label}: the chapter name is longer than 255 characters.')
+            continue
+        serializer = BankQuestionSerializer(data=payload)
+        if serializer.is_valid():
+            rows.append((name, serializer))
+        else:
+            errors.append(f'{label}: {_first_error(serializer.errors)}')
+
+    if errors:
+        return Response(
+            {'detail': 'Nothing was imported.', 'errors': errors[:25], 'error_count': len(errors)},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    chapters = {c.name.casefold(): c for c in subject.chapters.all()}
+    created_chapters = []
+    per_chapter = {}
+    with transaction.atomic():
+        last = subject.chapters.aggregate(m=Max('order'))['m']
+        next_order = 0 if last is None else last + 1
+        for name, serializer in rows:
+            chapter = fixed_chapter or chapters.get(name.casefold())
+            if chapter is None:
+                chapter = Chapter.objects.create(subject=subject, name=name, order=next_order)
+                next_order += 1
+                chapters[name.casefold()] = chapter
+                created_chapters.append(chapter.name)
+            serializer.save(chapter=chapter)
+            per_chapter[chapter.name] = per_chapter.get(chapter.name, 0) + 1
+
+    return Response(
+        {
+            'created': len(rows),
+            'chapters_created': created_chapters,
+            'by_chapter': per_chapter,
+            'subject': SubjectSerializer(subject, context={'request': request}).data,
+        },
+        status=status.HTTP_201_CREATED,
+    )
+
+
+class SubjectImportView(APIView):
+    """Upload a CSV into a subject; each row goes to the chapter it names."""
+
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request, pk):
+        subject = get_object_or_404(Subject, pk=pk, owner=request.user)
+        return _import_into_bank(request, subject)
+
+
+class ChapterImportView(APIView):
+    """Upload a CSV straight into one chapter (any chapter column is ignored)."""
+
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request, pk):
+        chapter = get_object_or_404(Chapter, pk=pk, subject__owner=request.user)
+        return _import_into_bank(request, chapter.subject, fixed_chapter=chapter)
 
 
 def copy_into_test(bank_question, test, order):

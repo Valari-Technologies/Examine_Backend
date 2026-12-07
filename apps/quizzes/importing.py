@@ -20,6 +20,7 @@ serializer expects.
 """
 import csv
 import io
+import re
 
 from .models import Question
 
@@ -39,8 +40,6 @@ HEADER = [
     'explanation',
 ]
 
-CHOICE_COLUMNS = ['choice_a', 'choice_b', 'choice_c', 'choice_d', 'choice_e']
-CHOICE_LETTERS = ['a', 'b', 'c', 'd', 'e']
 
 # Accepted spellings of each type. The codes are what the template hands out,
 # but an author editing in Excel will write what they think it is called, and
@@ -223,15 +222,34 @@ def _split_letters(raw):
     return list(cleaned) if cleaned else []
 
 
-def _choices(row, row_number, correct_raw, qtype, errors):
-    """Turn choice_a..e plus the `correct` column into option payloads."""
-    options = []
-    for letter, column in zip(CHOICE_LETTERS, CHOICE_COLUMNS):
-        text = (row.get(column) or '').strip()
-        if text:
-            options.append({'letter': letter, 'text': text})
+def _choice_key(column):
+    """The key a choice column answers to in ``correct``: choice_b and option_2 are both "b"."""
+    match = re.fullmatch(r'choice_([a-z])', column)
+    if match:
+        return match.group(1)
+    match = re.fullmatch(r'option_?(\d{1,2})', column)
+    if match and 1 <= int(match.group(1)) <= 26:
+        return chr(ord('a') + int(match.group(1)) - 1)
+    return None
 
-    keys = _split_letters(correct_raw)
+
+def _choices(row, row_number, correct_raw, qtype, errors):
+    """Turn the choice columns plus the `correct` column into option payloads.
+
+    Choices come from choice_a..choice_e or option_1..option_N (the bank
+    screen's template); ``correct`` may name them by letter or by number.
+    """
+    options = []
+    for column in row:
+        key = _choice_key(column or '')
+        text = (row.get(column) or '').strip()
+        if key and text:
+            options.append({'letter': key, 'text': text})
+
+    keys = [
+        chr(ord('a') + int(key) - 1) if key.isdigit() and int(key) >= 1 else key
+        for key in _split_letters(correct_raw)
+    ]
     unknown = [key for key in keys if key not in {o['letter'] for o in options}]
     if unknown:
         errors.append(
@@ -263,7 +281,8 @@ def _true_false_options(correct_raw, row_number, errors):
 
 def parse_row(row, row_number, errors):
     """One CSV row to one QuestionSerializer payload, or None if unusable."""
-    raw_type = (row.get('type') or '').strip().lower()
+    # A blank type means choose-one, as on the bank screen's template.
+    raw_type = (row.get('type') or '').strip().lower() or 'mc_one'
     qtype = TYPE_ALIASES.get(raw_type)
     if qtype is None:
         errors.append(
@@ -291,6 +310,9 @@ def parse_row(row, row_number, errors):
     correct_raw = (row.get('correct') or '').strip()
 
     payload = {
+        # Only the bank reads this (to file the question under a chapter);
+        # the exam import pops it before validation.
+        'chapter': (row.get('chapter') or '').strip(),
         'type': qtype,
         'prompt': prompt,
         'points': f'{points:.2f}',
@@ -341,7 +363,7 @@ def parse_csv(text):
         values = [(value or '').strip() for value in row.values() if value is not None]
         if not any(values):
             continue
-        if (row.get('type') or '').strip().startswith('#'):
+        if any((row.get(c) or '').strip().startswith('#') for c in ('type', 'chapter')):
             continue
 
         payload = parse_row(row, index, errors)
@@ -352,3 +374,56 @@ def parse_csv(text):
         errors.append('No question rows found — the template had nothing but its header.')
 
     return payloads, errors
+
+
+# --- The question bank's import -----------------------------------------
+#
+# The same file, plus a ``chapter`` column in front. One upload can fill a
+# whole subject: each row lands in the chapter it names, and a chapter that
+# does not exist yet is created. Names match case-insensitively, so "Optics"
+# and "optics " are the same chapter.
+
+BANK_HEADER = ['chapter'] + HEADER
+
+BANK_SAMPLE_CHAPTERS = ['Solar system', 'Chemistry basics', 'Chemistry basics', 'Biology', 'Physics']
+
+BANK_GUIDE = [
+    [],
+    ['# HOW TO FILL THIS IN — delete these lines and the examples above before importing.'],
+    ['# chapter', 'the chapter each question belongs to; new names become new chapters'],
+] + [[''] + line for line in GUIDE[2:]]
+
+
+def bank_template_csv() -> str:
+    """The bank's template: the exam template with a chapter column first."""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator='\n')
+    writer.writerow(BANK_HEADER)
+    for chapter, sample in zip(BANK_SAMPLE_CHAPTERS, SAMPLE_ROWS):
+        writer.writerow([chapter] + [sample.get(column, '') for column in HEADER])
+    for line in BANK_GUIDE:
+        writer.writerow(line)
+    return buffer.getvalue()
+
+
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024
+
+
+def read_upload(upload):
+    """The text of an uploaded CSV, or ``(None, reason)`` if it is not one."""
+    if upload is None:
+        return None, 'Attach the filled-in template as "file".'
+    if upload.size > MAX_UPLOAD_BYTES:
+        return None, 'That file is larger than 2 MB. A question template is a few kB.'
+
+    raw = upload.read()
+    wrong_format = reject_non_csv(upload.name, raw)
+    if wrong_format:
+        return None, wrong_format
+
+    try:
+        # utf-8-sig: Excel writes a byte-order mark, and without this the
+        # first header reads as "﻿type" and nothing matches.
+        return raw.decode('utf-8-sig'), None
+    except UnicodeDecodeError:
+        return raw.decode('latin-1'), None
