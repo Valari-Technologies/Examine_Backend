@@ -8,6 +8,7 @@ after someone took the test.
 """
 from decimal import Decimal
 
+from django.utils.text import slugify
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse
@@ -155,10 +156,11 @@ class BuildTests(FlowTestCase):
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
         self.assertFalse(Test.objects.exists())
 
-    def test_a_signed_in_author_gets_a_six_digit_exam_they_own(self):
+    def test_a_signed_in_author_gets_a_readable_exam_link_they_own(self):
         public_id, token = self.build_test()
-        self.assertTrue(public_id.isdigit())
-        self.assertEqual(len(public_id), 6)
+        name = Test.objects.get(public_id=public_id).name
+        self.assertRegex(public_id, r'^[a-z0-9-]+-[a-z2-9]{4}$')
+        self.assertTrue(public_id.startswith(slugify(name)[:40].strip('-')))
         test = Test.objects.get(public_id=public_id)
         self.assertEqual(test.owner, self.author())
         self.assertEqual(test.status, Test.Status.DRAFT)

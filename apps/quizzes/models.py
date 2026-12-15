@@ -9,7 +9,7 @@ nothing but a join. It also carries its own password hash: a test built with no
 account is administered by knowing its URL and its password, so the password
 cannot live on a user row that does not exist.
 
-``public_id`` is the number in the URL (``/428913``). It is deliberately not the
+``public_id`` is the id in the URL (``/python-quiz-k7m2``). It is deliberately not the
 primary key: a sequential pk in the URL would let anyone walk every test on the
 site by counting upward.
 """
@@ -21,16 +21,25 @@ from django.contrib.auth.hashers import check_password, make_password
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.utils import timezone
+from django.utils.text import slugify
 
 
-def generate_public_id():
-    """A short numeric id for the test URL.
+# No 0/o, 1/l/i: the code is read aloud and copied by hand.
+_CODE_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789'
 
-    Six digits with a non-zero first digit keeps URLs short and readable
-    (``/428913``) while leaving 900k values, and the randomness is what stops
-    the id space being walked. Collisions are resolved by the caller.
+
+def generate_public_id(name=''):
+    """A readable id for the test URL: the exam's name plus a short code.
+
+    ``Python Quiz 1`` becomes ``python-quiz-1-k7m2``. The name makes the link
+    recognisable; the four random characters keep it unique and stop links
+    being guessed from a name. It always ends in ``-xxxx``, so it can never
+    equal a fixed route such as ``login`` or ``mine``. Older tests keep their
+    six-digit ids. Collisions are resolved by the caller.
     """
-    return f"{secrets.randbelow(900_000) + 100_000}"
+    stem = slugify(name)[:40].strip('-') or 'exam'
+    code = ''.join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
+    return f'{stem}-{code}'
 
 
 class Test(models.Model):
@@ -50,7 +59,7 @@ class Test(models.Model):
     MAX_FREE_QUESTIONS = 50
     MAX_FREE_RESPONSES = 100
 
-    public_id = models.CharField(max_length=12, unique=True, db_index=True, editable=False)
+    public_id = models.CharField(max_length=60, unique=True, db_index=True, editable=False)
     name = models.CharField(max_length=255)
 
     # Null for a test built without an account — the common case. The password
@@ -140,7 +149,7 @@ class Test(models.Model):
             # Retry against the unique constraint rather than pre-checking: a
             # SELECT followed by an INSERT can still collide under concurrency.
             for _ in range(10):
-                candidate = generate_public_id()
+                candidate = generate_public_id(self.name)
                 if not Test.objects.filter(public_id=candidate).exists():
                     self.public_id = candidate
                     break
